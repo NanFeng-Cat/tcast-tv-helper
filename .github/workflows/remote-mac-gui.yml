@@ -38,9 +38,10 @@ jobs:
           cd "$RUNNER_TEMP"
           curl -sSL --fail https://github.com/novnc/noVNC/archive/refs/tags/v1.5.0.tar.gz -o novnc.tgz
           tar xzf novnc.tgz
-          python3 -m pip install --user --quiet websockify
+          python3 -m venv "$RUNNER_TEMP/vncenv"
+          "$RUNNER_TEMP/vncenv/bin/python" -m pip install -q websockify
           if ! command -v cloudflared >/dev/null 2>&1; then brew install cloudflared; fi
-          nohup python3 -m websockify --web "$RUNNER_TEMP/noVNC-1.5.0" 127.0.0.1:6080 127.0.0.1:5900 > "$RUNNER_TEMP/websockify.log" 2>&1 &
+          nohup "$RUNNER_TEMP/vncenv/bin/python" -m websockify --web "$RUNNER_TEMP/noVNC-1.5.0" 127.0.0.1:6080 127.0.0.1:5900 > "$RUNNER_TEMP/websockify.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/websockify.pid"
           nohup cloudflared tunnel --url http://127.0.0.1:6080 --no-autoupdate > "$RUNNER_TEMP/cloudflared.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/cloudflared.pid"
