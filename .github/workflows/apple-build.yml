@@ -16,8 +16,8 @@ permissions:
 
 jobs:
   build-apple:
-    runs-on: macos-latest
-    timeout-minutes: 45
+    runs-on: macos-15-intel
+    timeout-minutes: 30
     env:
       DEVELOPER_DIR_DEFAULT: ""
     steps:
@@ -27,7 +27,7 @@ jobs:
       - name: Select latest Xcode
         run: |
           set -euo pipefail
-          XCODE_DEV=$(ls -d /Applications/Xcode*.app/Contents/Developer | sort -V | tail -n 1)
+          XCODE_DEV=$(ls -d /Applications/Xcode*.app/Contents/Developer | (sort -V 2>/dev/null || sort) | tail -n 1)
           echo "Selected developer dir: $XCODE_DEV"
           sudo xcode-select -s "$XCODE_DEV"
           sudo xcodebuild -license accept || true
