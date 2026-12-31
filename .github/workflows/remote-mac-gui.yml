@@ -14,41 +14,276 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 235
     steps:
-      - name: Enable macOS Screen Sharing with known login password
-        env:
-          VNCPASS: ${{ secrets.MAC_VNC_PASS }}
-        run: |
-          set -e
-          echo "SIP status:"; csrutil status || true
-          sudo sysadminctl -resetPasswordFor runner -newPassword "$VNCPASS" || echo "sysadminctl rc=$?"
-          dscl . -passwd /Users/runner "" "$VNCPASS" 2>/dev/null || true
-          KICK="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
-          sudo "$KICK" -activate -configure -access -on -configure -restart -agent || true
-          sudo "$KICK" -configure -clientopts -setvnclegacy -vnclegacy yes || true
-          sudo "$KICK" -configure -clientopts -setvncpw -vncpw "$VNCPASS" || true
-          sudo defaults write /Library/Preferences/com.apple.RemoteManagement VNCLegacyConnectionsEnabled -bool true
-          sudo "$KICK" -configure -users runner -access -on -privs -all || true
-          sudo "$KICK" -restart -agent || true
-          sudo launchctl kickstart -k system/com.apple.screensharing || true
-          sleep 5
-          nc -z 127.0.0.1 5900 && echo "VNC 5900 listening OK"
-
-      - name: Start noVNC + Cloudflare tunnel (direct binaries)
-        env:
-          VNCPASS: ${{ secrets.MAC_VNC_PASS }}
+      - name: Prepare Python GUI server
         run: |
           set -e
           cd "$RUNNER_TEMP"
-          curl -sSL --fail https://github.com/novnc/noVNC/archive/refs/tags/v1.5.0.tar.gz -o novnc.tgz
-          tar xzf novnc.tgz
-          python3 -m venv "$RUNNER_TEMP/vncenv"
-          "$RUNNER_TEMP/vncenv/bin/python" -m pip install -q websockify
-          curl -sSL --fail https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz -o cf.tgz
+          python3 --version
+          python3 -m venv webgui_env
+          webgui_env/bin/python -m pip install -q pillow pyobjc-framework-Quartz
+
+      - name: Write GUI server script
+        run: |
+          cat > "$RUNNER_TEMP/gui_srv.py" <<'PYEOF'
+
+import os, sys, io, json, time, hmac, subprocess, tempfile, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+from PIL import Image
+import Quartz
+
+TOKEN = os.environ.get("GUI_TOKEN", "")
+SCREEN_W, SCREEN_H = 1280, 800
+
+def get_screen_size():
+    global SCREEN_W, SCREEN_H
+    sz = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+    SCREEN_W, SCREEN_H = int(sz.size.width), int(sz.size.height)
+
+get_screen_size()
+
+HTML = r"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Remote Mac Desktop</title>
+<style>
+body{margin:0;background:#1c1c1e;color:#eee;font-family:-apple-system,sans-serif;display:flex;flex-direction:column;height:100vh;overflow:hidden}
+#bar{padding:6px 10px;background:#2c2c2e;display:flex;gap:8px;align-items:center;font-size:13px;flex-wrap:wrap}
+#bar input{padding:4px 8px;border-radius:5px;border:1px solid #555;background:#111;color:#eee;width:240px}
+#bar button{padding:4px 10px;border-radius:5px;border:1px solid #666;background:#444;color:#fff;cursor:pointer}
+#wrap{flex:1;overflow:auto;display:flex;align-items:flex-start;justify-content:center}
+img{max-width:100%;cursor:crosshair;user-select:none;-webkit-user-drag:none}
+</style></head>
+<body>
+<div id="bar">
+  <b>云端 Mac 桌面</b><span id="st">连接中…</span>
+  <input id="pasteTxt" placeholder="在这里输入中文/文字 → 点右侧按钮粘贴进 Mac">
+  <button onclick="pasteText()">粘贴进 Mac (Cmd+V 已自动发)</button>
+  <button onclick="sendCombo('meta+v')">只按 Cmd+V</button>
+</div>
+<div id="wrap"><img id="scr" tabindex="0"></div>
+<script>
+const K = new URLSearchParams(location.search).get('key') || '';
+const img = document.getElementById('scr');
+const st = document.getElementById('st');
+let W = 1280, H = 800, frames = 0, lastFpsT = performance.now();
+
+async function loop() {
+  try {
+    const r = await fetch('/frame?key=' + encodeURIComponent(K) + '&t=' + Date.now(), {cache: 'no-store'});
+    if (!r.ok) { st.textContent = 'HTTP ' + r.status; setTimeout(loop, 1000); return; }
+    W = parseInt(r.headers.get('X-Screen-W') || W);
+    H = parseInt(r.headers.get('X-Screen-H') || H);
+    const b = await r.blob();
+    const u = URL.createObjectURL(b);
+    img.onload = () => { URL.revokeObjectURL(u); frames++; };
+    img.src = u;
+    const now = performance.now();
+    if (now - lastFpsT > 2000) { st.textContent = (frames * 1000 / (now - lastFpsT)).toFixed(1) + ' FPS'; frames = 0; lastFpsT = now; }
+    requestAnimationFrame(() => setTimeout(loop, 20));
+  } catch(e) { setTimeout(loop, 800); }
+}
+
+function pos(e) {
+  const r = img.getBoundingClientRect();
+  return { x: Math.round((e.clientX - r.left) * W / r.width), y: Math.round((e.clientY - r.top) * H / r.height) };
+}
+function send(o) {
+  fetch('/event?key=' + encodeURIComponent(K), {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(o)}).catch(()=>{});
+}
+let btn = 0;
+img.addEventListener('contextmenu', e => e.preventDefault());
+img.addEventListener('mousemove', e => { if (!e.buttons) { const p = pos(e); send({t:'move', x:p.x, y:p.y}); } });
+img.addEventListener('mousedown', e => { e.preventDefault(); img.focus(); btn = e.button; const p = pos(e); send({t:'down', x:p.x, y:p.y, b:e.button}); });
+window.addEventListener('mouseup', e => { const p = pos(e); send({t:'up', x:p.x, y:p.y, b:e.button}); });
+img.addEventListener('wheel', e => { e.preventDefault(); send({t:'scroll', dy: -Math.sign(e.deltaY)*3}); }, {passive:false});
+img.addEventListener('dblclick', e => { const p = pos(e); send({t:'click', x:p.x, y:p.y, b:0, n:2}); });
+
+window.addEventListener('keydown', e => {
+  if (document.activeElement && document.activeElement.id === 'pasteTxt') return;
+  e.preventDefault();
+  let flags = (e.metaKey ? 0x100000 : 0) | (e.shiftKey ? 0x20000 : 0) | (e.altKey ? 0x80000 : 0) | (e.ctrlKey ? 0x40000 : 0);
+  send({t:'key', k: e.key, code: e.code, d: true, f: flags});
+});
+window.addEventListener('keyup', e => {
+  if (document.activeElement && document.activeElement.id === 'pasteTxt') return;
+  e.preventDefault();
+  send({t:'key', k: e.key, code: e.code, d: false});
+});
+function sendCombo(s) { send({t:'combo', s: s}); }
+function pasteText() {
+  const v = document.getElementById('pasteTxt').value;
+  if (!v) return;
+  send({t:'paste', text: v});
+}
+loop();
+</script></body></html>
+"""
+
+VK = {
+    "Enter": 36, " ": 49, "Backspace": 51, "Tab": 48, "Escape": 53,
+    "ArrowLeft": 123, "ArrowRight": 124, "ArrowDown": 125, "ArrowUp": 126,
+    "Delete": 117, "Home": 115, "End": 119, "PageUp": 116, "PageDown": 121,
+}
+for i, ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
+    pass
+CHAR_VK = {}
+# macOS ANSI virtual keycodes
+ANSI = {
+    'a':0,'s':1,'d':2,'f':3,'h':4,'g':5,'z':6,'x':7,'c':8,'v':9,'b':11,'q':12,'w':13,'e':14,'r':15,'y':16,'t':17,
+    '1':18,'2':19,'3':20,'4':21,'6':22,'5':23,'=':24,'9':25,'7':26,'-':27,'8':28,'0':29,']':30,'o':31,'u':32,'[':33,
+    'i':34,'p':35,'l':37,'j':38,"'":39,'k':40,';':41,'\\':42,',':43,'/':44,'n':45,'m':46,'.':47,'`':50,
+}
+
+def post_key_vk(vk, down, flags=0):
+    ev = Quartz.CGEventCreateKeyboardEvent(None, vk, bool(down))
+    Quartz.CGEventSetFlags(ev, flags)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+
+def do_paste(text):
+    p = subprocess.Popen(["pbcopy"], stdin=subprocess.PIPE)
+    p.communicate(text.encode("utf-8"))
+    time.sleep(0.05)
+    # Cmd (0x100000) + V (keycode 9)
+    post_key_vk(9, True, 0x100000)
+    post_key_vk(9, False, 0x100000)
+
+class Hdl(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def ok_key(self):
+        q = parse_qs(urlparse(self.path).query)
+        k = (q.get("key") or [""])[0]
+        return hmac.compare_digest(k, TOKEN)
+
+    def send_bytes(self, code, ctype, data, extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        if extra:
+            for k, v in extra.items():
+                self.send_header(k, str(v))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if not self.ok_key():
+            self.send_bytes(401, "text/plain", b"unauthorized")
+            return
+        if path in ("/", "/index.html"):
+            self.send_bytes(200, "text/html; charset=utf-8", HTML.encode("utf-8"))
+            return
+        if path == "/frame":
+            tmp = tempfile.mktemp(suffix=".png")
+            try:
+                subprocess.run(["/usr/sbin/screencapture", "-x", tmp], timeout=10)
+                im = Image.open(tmp).convert("RGB")
+                get_screen_size()
+                w, h = im.size
+                scale = 1280.0 / max(w, 1)
+                if w > 1280:
+                    im = im.resize((1280, int(h * scale)), Image.BILINEAR)
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=62)
+                self.send_bytes(200, "image/jpeg", buf.getvalue(), {"X-Screen-W": SCREEN_W, "X-Screen-H": SCREEN_H})
+            except Exception as e:
+                self.send_bytes(500, "text/plain", str(e).encode("utf-8", "replace"))
+            finally:
+                try: os.remove(tmp)
+                except Exception: pass
+            return
+        self.send_bytes(404, "text/plain", b"nf")
+
+    def do_POST(self):
+        if not self.ok_key():
+            self.send_bytes(401, "text/plain", b"unauthorized")
+            return
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            d = json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception:
+            self.send_bytes(400, "text/plain", b"bad json")
+            return
+        t = d.get("t")
+        try:
+            if t in ("move", "down", "up", "click"):
+                x, y = float(d.get("x", 0)), float(d.get("y", 0))
+                b = int(d.get("b", 0))
+                pt = Quartz.CGPointMake(x, y)
+                etype = 5
+                btn = Quartz.kCGMouseButtonLeft
+                if t == "move":
+                    etype = 5
+                elif t == "down":
+                    etype = 3 if b == 2 else 1
+                    btn = Quartz.kCGMouseButtonRight if b == 2 else Quartz.kCGMouseButtonLeft
+                elif t == "up":
+                    etype = 4 if b == 2 else 2
+                    btn = Quartz.kCGMouseButtonRight if b == 2 else Quartz.kCGMouseButtonLeft
+                elif t == "click":
+                    Quartz.CGEventPost(Quartz.kCGHIDEventTap, Quartz.CGEventCreateMouseEvent(None, 1, pt, 0))
+                    Quartz.CGEventPost(Quartz.kCGHIDEventTap, Quartz.CGEventCreateMouseEvent(None, 2, pt, 0))
+                    for _ in range(1 if int(d.get("n", 1)) == 1 else 2):
+                        pass
+                    self.send_bytes(200, "application/json", b"{}")
+                    return
+                ev = Quartz.CGEventCreateMouseEvent(None, etype, pt, btn)
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+            elif t == "scroll":
+                ev = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitLine, 1, int(d.get("dy", 0)))
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+            elif t == "key":
+                k = d.get("k", "")
+                code = d.get("code", "")
+                f = int(d.get("f", 0))
+                vk = None
+                if k in VK:
+                    vk = VK[k]
+                elif len(k) == 1 and k.lower() in ANSI:
+                    vk = ANSI[k.lower()]
+                    if (k.isupper() and not (f & 0x20000)):
+                        post_key_vk(56, True, f)
+                        post_key_vk(ANSI[k.lower()], bool(d.get("d")), f | 0x20000)
+                        post_key_vk(ANSI[k.lower()], False, f | 0x20000)
+                        post_key_vk(56, False, f)
+                        self.send_bytes(200, "application/json", b"{}")
+                        return
+                elif code == "ShiftLeft" or code == "ShiftRight":
+                    vk = 56
+                elif code.startswith("Meta") or code.startswith("Cmd"):
+                    vk = 55
+                elif code.startswith("Control"):
+                    vk = 59
+                elif code.startswith("Alt"):
+                    vk = 58
+                if vk is not None:
+                    post_key_vk(vk, bool(d.get("d")), f)
+            elif t == "paste":
+                do_paste(str(d.get("text", "")))
+        except Exception as e:
+            self.send_bytes(500, "text/plain", str(e).encode("utf-8", "replace"))
+            return
+        self.send_bytes(200, "application/json", b"{}")
+
+if __name__ == "__main__":
+    # take a warmup screenshot for diagnostics
+    srv = ThreadingHTTPServer(("127.0.0.1", 6080), Hdl)
+    srv.serve_forever()
+
+PYEOF
+          cd "$RUNNER_TEMP" && python3 -m py_compile gui_srv.py
+
+      - name: Launch GUI server and tunnel
+        run: |
+          set -e
+          cd "$RUNNER_TEMP"
+          export GUI_TOKEN=$(python3 -c "import secrets; print(secrets.token_hex(16))")
+          nohup "$RUNNER_TEMP/webgui_env/bin/python" "$RUNNER_TEMP/gui_srv.py" > "$RUNNER_TEMP/guisrv.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/guisrv.pid"
+          curl -sSL --fail --connect-timeout 15 --max-time 120 --retry 3 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz -o cf.tgz
           tar xzf cf.tgz
           chmod +x "$RUNNER_TEMP/cloudflared"
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          nohup "$RUNNER_TEMP/vncenv/bin/python" -m websockify --web "$RUNNER_TEMP/noVNC-1.5.0" 127.0.0.1:6080 127.0.0.1:5900 > "$RUNNER_TEMP/websockify.log" 2>&1 &
-          echo $! > "$RUNNER_TEMP/websockify.pid"
           nohup "$RUNNER_TEMP/cloudflared" tunnel --url http://127.0.0.1:6080 --no-autoupdate > "$RUNNER_TEMP/cloudflared.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/cloudflared.pid"
           URL=""
@@ -58,17 +293,21 @@ jobs:
             sleep 2
           done
           if [ -z "$URL" ]; then echo "Tunnel failed:"; tail -n 40 "$RUNNER_TEMP/cloudflared.log"; exit 1; fi
-          HOSTONLY=$(echo "$URL" | sed -E 's#https://([^/]+).*#\1#')
-          NOVNC="$URL/vnc.html?autoconnect=true&resize=scale"
-          printf "NOVNC_URL=%s\nHOST=%s\nVNC_PASSWORD=%s\n" "$NOVNC" "$HOSTONLY" "$VNCPASS" > "$RUNNER_TEMP/gui_session.txt"
-          echo "Tunnel ready."
-          echo "NOVNC_URL=$NOVNC" >> "$GITHUB_STEP_SUMMARY"
+          sleep 3
+          # capture a local test screenshot using same method to prove desktop renders
+          "$RUNNER_TEMP/webgui_env/bin/python" -c "import subprocess,Quartz; subprocess.run(['/usr/sbin/screencapture','-x','$RUNNER_TEMP/local_scr.png']); print('main display bounds:', Quartz.CGDisplayBounds(Quartz.CGMainDisplayID()).size.width, Quartz.CGDisplayBounds(Quartz.CGMainDisplayID()).size.height)"
+          FULL_URL="$URL/?key=$GUI_TOKEN"
+          printf "URL=%s\n" "$FULL_URL" > "$RUNNER_TEMP/gui_session.txt"
+          echo "Web GUI URL written to artifact."
 
-      - name: Upload private session info
+      - name: Upload session link and test screenshot
         uses: actions/upload-artifact@v4
         with:
-          name: mac-gui-session
-          path: ${{ runner.temp }}/gui_session.txt
+          name: mac-webgui-session
+          path: |
+            ${{ runner.temp }}/gui_session.txt
+            ${{ runner.temp }}/local_scr.png
+            ${{ runner.temp }}/guisrv.log
           if-no-files-found: error
           retention-days: 1
 
@@ -78,9 +317,9 @@ jobs:
           case "$MINS" in ''|*[!0-9]*) MINS=120;; esac
           if [ "$MINS" -gt 225 ]; then MINS=225; fi
           END=$(( $(date +%s) + MINS * 60 ))
-          echo "Keeping desktop alive for $MINS minutes. Cancel workflow to stop early."
+          echo "Keeping web desktop alive for $MINS minutes."
           while [ $(date +%s) -lt $END ]; do
             sleep 20
-            kill -0 $(cat "$RUNNER_TEMP/websockify.pid") 2>/dev/null || { echo "websockify died"; cat "$RUNNER_TEMP/websockify.log"; exit 1; }
+            kill -0 $(cat "$RUNNER_TEMP/guisrv.pid") 2>/dev/null || { echo "gui server died"; cat "$RUNNER_TEMP/guisrv.log"; exit 1; }
             kill -0 $(cat "$RUNNER_TEMP/cloudflared.pid") 2>/dev/null || { echo "cloudflared died"; exit 1; }
           done
