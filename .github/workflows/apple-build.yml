@@ -1,0 +1,165 @@
+name: T-Cast Apple Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+      - apple-build
+    paths:
+      - 'apps/apple/**'
+      - '.github/workflows/apple-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-apple:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR_DEFAULT: ""
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          set -euo pipefail
+          XCODE_DEV=$(ls -d /Applications/Xcode*.app/Contents/Developer | sort -V | tail -n 1)
+          echo "Selected developer dir: $XCODE_DEV"
+          sudo xcode-select -s "$XCODE_DEV"
+          sudo xcodebuild -license accept || true
+          xcodebuild -version
+          SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iOS SDK version: $SDK_VER"
+          HINGE_FLAG=$(python3 -c "v=[int(x) for x in '$SDK_VER'.split('.')[:2]]; print('HAS_HINGE_API' if (v[0], v[1] if len(v)>1 else 0) >= (27,1) else '')")
+          echo "HAS_HINGE_API flag: '${HINGE_FLAG}'"
+          echo "HINGE_FLAG=$HINGE_FLAG" >> "$GITHUB_ENV"
+
+      - name: Install XcodeGen
+        run: |
+          brew install xcodegen || brew upgrade xcodegen || true
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: |
+          cd apps/apple
+          xcodegen generate --spec project.yml
+          ls -la TCast.xcodeproj
+
+      - name: Build and run protocol self-tests
+        run: |
+          set -euo pipefail
+          cd apps/apple
+          mkdir -p build out
+          if ! xcodebuild -project TCast.xcodeproj -target TCastSelfTest -configuration Release -sdk macosx -derivedDataPath build/dd_test CODE_SIGNING_ALLOWED=NO build > build/selftest_build.log 2>&1; then
+            echo "SelfTest target failed to build:"
+            tail -n 150 build/selftest_build.log
+            exit 1
+          fi
+          TEST_BIN="build/dd_test/Build/Products/Release/TCastSelfTest"
+          chmod +x "$TEST_BIN"
+          "$TEST_BIN" | tee build/selftest_run.log
+
+      - name: Build macOS universal app and ad-hoc sign
+        run: |
+          set -euo pipefail
+          cd apps/apple
+          if ! xcodebuild -project TCast.xcodeproj -target TCastMac -configuration Release -sdk macosx -derivedDataPath build/dd_mac ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build > build/mac_build.log 2>&1; then
+            echo "macOS app failed to build:"
+            tail -n 150 build/mac_build.log
+            exit 1
+          fi
+          APP_PATH=$(find build/dd_mac/Build/Products/Release -maxdepth 1 -name "*.app" -type d | head -n 1)
+          echo "Built app: $APP_PATH"
+          codesign --force --deep --sign - --timestamp=none "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          lipo -info "$APP_PATH/Contents/MacOS/T-Cast" || true
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "out/T-Cast-Mac-v1.2.0-universal-adhoc.zip"
+          ls -lh out/
+
+      - name: Build unsigned iOS IPA (with iOS 27.1 hinge gate, auto fallback if needed)
+        run: |
+          set -euo pipefail
+          cd apps/apple
+          FLAGS="${HINGE_FLAG}"
+          echo "First iOS build attempt with SWIFT_ACTIVE_COMPILATION_CONDITIONS='${FLAGS}'"
+          if xcodebuild -project TCast.xcodeproj -target TCastMobile -configuration Release -sdk iphoneos -derivedDataPath build/dd_ios CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" ARCHS="arm64" ONLY_ACTIVE_ARCH=NO SWIFT_ACTIVE_COMPILATION_CONDITIONS="${FLAGS}" build > build/ios_build.log 2>&1; then
+            echo "used_hinge_api=${FLAGS}" > build/hinge_build_status.txt
+          else
+            cp build/ios_build.log build/ios_build_attempt1_failed.log
+            echo "First attempt failed; extracting last errors and retrying without HAS_HINGE_API so IPA is still produced:"
+            grep -E "error:" build/ios_build_attempt1_failed.log | tail -n 40 || tail -n 100 build/ios_build_attempt1_failed.log
+            rm -rf build/dd_ios
+            FLAGS=""
+            if ! xcodebuild -project TCast.xcodeproj -target TCastMobile -configuration Release -sdk iphoneos -derivedDataPath build/dd_ios CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" ARCHS="arm64" ONLY_ACTIVE_ARCH=NO SWIFT_ACTIVE_COMPILATION_CONDITIONS="" build > build/ios_build_retry.log 2>&1; then
+              echo "Fallback iOS build ALSO failed:"
+              tail -n 150 build/ios_build_retry.log
+              exit 1
+            fi
+            echo "used_hinge_api=FALLBACK_DISABLED (see ios_build_attempt1_failed.log)" > build/hinge_build_status.txt
+          fi
+
+          IPA_APP=$(find build/dd_ios/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" -type d | head -n 1)
+          echo "Built iOS app bundle: $IPA_APP"
+          rm -rf build/ipa
+          mkdir -p build/ipa/Payload
+          cp -R "$IPA_APP" build/ipa/Payload/
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$IPA_APP/Info.plist" || true
+          (cd build/ipa && zip -qry ../../out/T-Cast-iPad-iPhoneDuo-v1.2.0-unsigned.ipa Payload)
+          ls -lh out/
+
+      - name: Write checksums and install notes
+        run: |
+          set -euo pipefail
+          cd apps/apple
+          cp build/selftest_run.log out/selftest_result.txt
+          cp build/hinge_build_status.txt out/hinge_build_status.txt
+          shasum -a 256 out/T-Cast-Mac-v1.2.0-universal-adhoc.zip out/T-Cast-iPad-iPhoneDuo-v1.2.0-unsigned.ipa > out/SHA256SUMS.txt
+          cat > out/README_安装说明.txt <<'EOF'
+          T-Cast 1.2.0 苹果端安装说明
+          =============================
+
+          1. Mac 包：T-Cast-Mac-v1.2.0-universal-adhoc.zip
+             - 原生 SwiftUI + 液态玻璃，含 arm64 + x86_64 通用二进制，无 Electron/WebView。
+             - 已做 ad-hoc 签名（codesign --sign -），未经过 Apple 公证。
+             - 若首次双击被 Gatekeeper 拦截：右键图标 →「打开」；或在终端执行：
+               xattr -dr com.apple.quarantine "/Applications/T-Cast.app"
+               （先解压后把 T-Cast.app 拖进「应用程序」再执行。）
+
+          2. iPad / iPhone Duo 未签名包：T-Cast-iPad-iPhoneDuo-v1.2.0-unsigned.ipa
+             - 未签名 IPA，请用 Sideloadly / AltStore / 巨魔商店（TrollStore）自行签名安装。
+             - 原生 SwiftUI 自适应布局（宽屏三栏 / 中宽两栏 / 窄屏分段 Tab），iOS 26+ 采用系统原生 Liquid Glass。
+             - 多语言：默认跟随系统，右上角胶囊下拉可手动切换，严格对齐官网 11 种语言并记忆选择。
+             - 门禁与方向规则：
+               * 先过反伪装与机型核对（utsname.machine / hw.machine 交叉校验 + 本地缓存 + 联网型号检索），
+                 模拟器、改机型、动态库注入环境一律拦截。
+               * 平板：直接进入并播放启动动画，方向自适应（非门禁锁定）。
+               * 折叠屏：物理铰链优先判定，未展开 / 合到外屏时锁竖屏显示「请展开屏幕使用」并播放展开动画，
+                 完全展开后自动进入主界面；绝不按屏幕比例猜测折叠形态。
+               * 直板 iPhone：显示「该机型不支持」并锁定竖屏。
+               * iOS 27.1 铰链接口（HAS_HINGE_API）若云端 SDK 不支持会自动回退编译（见 hinge_build_status.txt），
+                 回退时已知折叠型号联网核对后仍显示展开提示而不误判为直板。
+
+          协议自测结果见 selftest_result.txt（AES-128-CBC、帧切分、安装进度解析、WOL、UDP 解析、局域网 HTTP Range 全对拍）。
+          EOF
+          ls -lh out/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: T-Cast-Apple-v1.2.0
+          path: |
+            apps/apple/out/*
+          if-no-files-found: error
+
+      - name: Upload diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: T-Cast-Apple-BuildLogs
+          path: |
+            apps/apple/build/*.log
+          if-no-files-found: ignore

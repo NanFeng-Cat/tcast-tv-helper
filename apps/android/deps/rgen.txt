@@ -1,0 +1,8 @@
+D:\_dl_model\tcast-tv-helper\apps\android\deps\rgen\androidx/annotation/experimental\R.java
+D:\_dl_model\tcast-tv-helper\apps\android\deps\rgen\androidx/arch/core\R.java
+D:\_dl_model\tcast-tv-helper\apps\android\deps\rgen\androidx/core\R.java
+D:\_dl_model\tcast-tv-helper\apps\android\deps\rgen\androidx/lifecycle/runtime\R.java
+D:\_dl_model\tcast-tv-helper\apps\android\deps\rgen\androidx/versionedparcelable\R.java
+D:\_dl_model\tcast-tv-helper\apps\android\deps\rgen\androidx/window\R.java
+D:\_dl_model\tcast-tv-helper\apps\android\deps\rgen\androidx/window/java\R.java
+D:\_dl_model\tcast-tv-helper\apps\android\deps\rgen\androidx/window/extensions/core\R.java

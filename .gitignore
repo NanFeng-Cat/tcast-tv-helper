@@ -5,3 +5,18 @@ venv/
 .env
 *.log
 .DS_Store
+
+# build outputs & signing secrets (never commit)
+**/build/
+**/out/
+.hvigor/
+oh_modules/
+.idea/
+*.idsig
+*.keystore
+*.p12
+*.p7b
+*.jks
+*.pfx
+*.pass.txt
+selftest_result.txt

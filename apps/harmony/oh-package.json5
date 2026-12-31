@@ -1,0 +1,10 @@
+{
+  "name": "tcast-harmony",
+  "version": "1.2.0",
+  "modelVersion": "6.26.24",
+  "description": "T-Cast native ArkUI TV remote and app installer",
+  "main": "",
+  "author": "YufengLab",
+  "license": "Apache-2.0",
+  "dependencies": {}
+}

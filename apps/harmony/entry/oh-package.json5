@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "1.2.0",
+  "description": "T-Cast entry module",
+  "main": "",
+  "author": "YufengLab",
+  "license": "Apache-2.0",
+  "dependencies": {}
+}

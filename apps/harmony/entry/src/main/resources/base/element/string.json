@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "app_name",
+      "value": "T-Cast 电视助手"
+    },
+    {
+      "name": "module_desc",
+      "value": "T-Cast 电视遥控与应用安装助手"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "T-Cast 电视助手主入口"
+    }
+  ]
+}
