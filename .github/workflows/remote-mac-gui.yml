@@ -14,23 +14,25 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 235
     steps:
-      - name: Enable macOS Screen Sharing (password protected)
+      - name: Enable macOS Screen Sharing with known login password
         env:
           VNCPASS: ${{ secrets.MAC_VNC_PASS }}
         run: |
           set -e
           echo "SIP status:"; csrutil status || true
+          sudo dscl . -passwd /Users/runner "$VNCPASS"
           KICK="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
           sudo "$KICK" -activate -configure -access -on -configure -restart -agent || true
           sudo "$KICK" -configure -clientopts -setvnclegacy -vnclegacy yes || true
+          sudo "$KICK" -configure -clientopts -setvncpw -vncpw "$VNCPASS" || true
           sudo defaults write /Library/Preferences/com.apple.RemoteManagement VNCLegacyConnectionsEnabled -bool true
-          sudo "$KICK" -configure -clientopts -setvncpw -vncpw "$VNCPASS"
           sudo "$KICK" -configure -users runner -access -on -privs -all || true
+          sudo "$KICK" -restart -agent || true
           sudo launchctl kickstart -k system/com.apple.screensharing || true
           sleep 5
           nc -z 127.0.0.1 5900 && echo "VNC 5900 listening OK"
 
-      - name: Start noVNC + Cloudflare tunnel
+      - name: Start noVNC + Cloudflare tunnel (direct binaries)
         env:
           VNCPASS: ${{ secrets.MAC_VNC_PASS }}
         run: |
@@ -40,10 +42,13 @@ jobs:
           tar xzf novnc.tgz
           python3 -m venv "$RUNNER_TEMP/vncenv"
           "$RUNNER_TEMP/vncenv/bin/python" -m pip install -q websockify
-          if ! command -v cloudflared >/dev/null 2>&1; then brew install cloudflared; fi
+          curl -sSL --fail https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz -o cf.tgz
+          tar xzf cf.tgz
+          chmod +x "$RUNNER_TEMP/cloudflared"
+          export HOMEBREW_NO_AUTO_UPDATE=1
           nohup "$RUNNER_TEMP/vncenv/bin/python" -m websockify --web "$RUNNER_TEMP/noVNC-1.5.0" 127.0.0.1:6080 127.0.0.1:5900 > "$RUNNER_TEMP/websockify.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/websockify.pid"
-          nohup cloudflared tunnel --url http://127.0.0.1:6080 --no-autoupdate > "$RUNNER_TEMP/cloudflared.log" 2>&1 &
+          nohup "$RUNNER_TEMP/cloudflared" tunnel --url http://127.0.0.1:6080 --no-autoupdate > "$RUNNER_TEMP/cloudflared.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/cloudflared.pid"
           URL=""
           for i in $(seq 1 40); do
@@ -52,9 +57,10 @@ jobs:
             sleep 2
           done
           if [ -z "$URL" ]; then echo "Tunnel failed:"; tail -n 40 "$RUNNER_TEMP/cloudflared.log"; exit 1; fi
+          HOSTONLY=$(echo "$URL" | sed -E 's#https://([^/]+).*#\1#')
           NOVNC="$URL/vnc.html?autoconnect=true&resize=scale"
-          printf "NOVNC_URL=%s\nVNC_PASSWORD=%s\n" "$NOVNC" "$VNCPASS" > "$RUNNER_TEMP/gui_session.txt"
-          echo "Tunnel ready (link & password uploaded to private artifact mac-gui-session)."
+          printf "NOVNC_URL=%s\nHOST=%s\nVNC_PASSWORD=%s\n" "$NOVNC" "$HOSTONLY" "$VNCPASS" > "$RUNNER_TEMP/gui_session.txt"
+          echo "Tunnel ready."
           echo "NOVNC_URL=$NOVNC" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload private session info
