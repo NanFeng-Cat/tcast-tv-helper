@@ -1,26 +1,39 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Minimal T-Cast client (TCP port 6553) for TCL / FFalcon / ThunderBird (雷鸟) Android TVs.
+"""T-Cast / MagiConnect client (TCP port 6553) for TCL / FFalcon / ThunderBird (雷鸟) TVs.
 
-Provides handshake, heartbeat keep-alive, app listing, activity launching and
-APK push-install over the local network without ADB or USB cables.
+Supports plaintext and AES-128-CBC encrypted sessions (auto-negotiated per the official
+MagiConnect / T-Cast Android SDK), heartbeat keep-alive, TV identity info, app listing,
+activity launching and APK push-install.
 
-Only the Python standard library is required (Python 3.8+).
+Plaintext mode uses only the Python standard library (Python 3.8+).
+AES-128-CBC uses built-in Windows CNG (bcrypt.dll) on Windows; on macOS/Linux it uses
+'cryptography' if installed, falling back to the 'openssl' command-line tool.
 """
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
+import re
 import socket
 import struct
+import subprocess
 import sys
 import time
-from typing import Callable, List, Optional, Tuple
+import uuid
+from typing import Callable, Dict, List, Optional, Tuple
 
 DEFAULT_PORT = 6553
 MAX_FRAME = 16 * 1024 * 1024
+
+# T-Cast / MagiConnect "tnscreen" SDK AES-128-CBC parameters.
+# Verified in official MagiConnect APK: key from libjnitool.so NativeUtil.getKey()
+# ("tnscreentnscreen"), IV hardcoded in Cd.b.h as {0x12,0x34,...,0xef} x2 (16 bytes).
+TCL_AES_KEY = b"tnscreentnscreen"
+TCL_AES_IV = bytes.fromhex("1234567890abcdef1234567890abcdef")
 
 STATE_LABELS = {
     "1": "downloading",
@@ -43,18 +56,167 @@ def encode_text(text: str) -> bytes:
     return frame(text.encode("utf-8"))
 
 
-def extract_frames(buf: bytes) -> Tuple[List[str], bytes]:
-    """Extract complete length-prefixed UTF-8 frames; return (messages, remaining)."""
-    out: List[str] = []
+def extract_raw_frames(buf: bytes) -> Tuple[List[bytes], bytes]:
+    """Extract complete length-prefixed raw byte frames; return (payloads, remaining)."""
+    out: List[bytes] = []
     while len(buf) >= 4:
         (n,) = struct.unpack(">I", buf[:4])
         if n == 0 or n > MAX_FRAME:
             raise TCastError("Invalid frame length: %d" % n)
         if len(buf) < 4 + n:
             break
-        out.append(buf[4:4 + n].decode("utf-8", "replace"))
+        out.append(buf[4:4 + n])
         buf = buf[4 + n:]
     return out, buf
+
+
+def extract_frames(buf: bytes) -> Tuple[List[str], bytes]:
+    """Extract complete length-prefixed UTF-8 frames; return (messages, remaining)."""
+    raw, rest = extract_raw_frames(buf)
+    return [b.decode("utf-8", "replace") for b in raw], rest
+
+
+def _pkcs7_pad(data: bytes, block: int = 16) -> bytes:
+    pad = block - (len(data) % block)
+    return data + bytes([pad]) * pad
+
+
+def _pkcs7_unpad(data: bytes, block: int = 16) -> bytes:
+    if not data or len(data) % block != 0:
+        raise TCastError("Invalid PKCS7 padded data length")
+    pad = data[-1]
+    if pad < 1 or pad > block or data[-pad:] != bytes([pad]) * pad:
+        raise TCastError("Invalid PKCS7 padding")
+    return data[:-pad]
+
+
+_BCRYPT_DLL = None
+
+
+def _get_bcrypt():
+    global _BCRYPT_DLL
+    if _BCRYPT_DLL is None:
+        if sys.platform != "win32":
+            raise TCastError("Windows CNG (bcrypt.dll) is only available on Windows")
+        _BCRYPT_DLL = ctypes.WinDLL("bcrypt.dll")
+    return _BCRYPT_DLL
+
+
+def _cng_aes(data: bytes, key: bytes, iv: bytes, encrypt: bool) -> bytes:
+    """AES-128-CBC with PKCS7 padding via Windows CNG (bcrypt.dll)."""
+    dll = _get_bcrypt()
+    BCRYPT_BLOCK_PADDING = 0x00000001
+    STATUS_BUFFER_TOO_SMALL = 0xC0000023
+
+    h_alg = ctypes.c_void_p()
+    if dll.BCryptOpenAlgorithmProvider(ctypes.byref(h_alg), ctypes.c_wchar_p("AES"), None, 0) != 0:
+        raise TCastError("BCryptOpenAlgorithmProvider failed")
+    try:
+        chain_mode = ctypes.c_wchar_p("ChainingModeCBC")
+        st = dll.BCryptSetProperty(h_alg, ctypes.c_wchar_p("ChainingMode"), chain_mode,
+                                   (len("ChainingModeCBC") + 1) * 2, 0)
+        if st != 0:
+            raise TCastError("BCryptSetProperty(ChainingModeCBC) failed")
+
+        obj_len = ctypes.c_ulong(0)
+        cb_ret = ctypes.c_ulong(0)
+        if dll.BCryptGetProperty(h_alg, ctypes.c_wchar_p("ObjectLength"),
+                                 ctypes.byref(obj_len), ctypes.sizeof(obj_len), ctypes.byref(cb_ret), 0) != 0:
+            raise TCastError("BCryptGetProperty(ObjectLength) failed")
+        key_obj = (ctypes.c_ubyte * obj_len.value)()
+        h_key = ctypes.c_void_p()
+        key_buf = (ctypes.c_ubyte * len(key)).from_buffer_copy(key)
+        if dll.BCryptGenerateSymmetricKey(h_alg, ctypes.byref(h_key), key_obj, obj_len.value,
+                                          key_buf, len(key), 0) != 0:
+            raise TCastError("BCryptGenerateSymmetricKey failed")
+        try:
+            in_buf = (ctypes.c_ubyte * max(1, len(data)))()
+            if data:
+                ctypes.memmove(in_buf, data, len(data))
+            iv_buf = (ctypes.c_ubyte * len(iv)).from_buffer_copy(iv)
+            iv_len = len(iv)
+            res_len = ctypes.c_ulong(0)
+
+            fn = dll.BCryptEncrypt if encrypt else dll.BCryptDecrypt
+            st = fn(h_key, in_buf, len(data), None, iv_buf, iv_len, None, 0, ctypes.byref(res_len), BCRYPT_BLOCK_PADDING)
+            if st not in (0, STATUS_BUFFER_TOO_SMALL):
+                raise TCastError("BCrypt%s size query failed (0x%08X)" % ("Encrypt" if encrypt else "Decrypt", st & 0xFFFFFFFF))
+
+            out_cap = max(res_len.value, len(data) + 32)
+            out_buf = (ctypes.c_ubyte * out_cap)()
+            iv_buf2 = (ctypes.c_ubyte * iv_len).from_buffer_copy(iv)
+            st = fn(h_key, in_buf, len(data), None, iv_buf2, iv_len, out_buf, out_cap, ctypes.byref(res_len), BCRYPT_BLOCK_PADDING)
+            if st != 0:
+                raise TCastError("BCrypt%s failed (0x%08X)" % ("Encrypt" if encrypt else "Decrypt", st & 0xFFFFFFFF))
+            return bytes(out_buf[:res_len.value])
+        finally:
+            dll.BCryptDestroyKey(h_key)
+    finally:
+        dll.BCryptCloseAlgorithmProvider(h_alg, 0)
+
+
+def _openssl_aes(data: bytes, key: bytes, iv: bytes, encrypt: bool) -> bytes:
+    """AES-128-CBC with PKCS#7 via the openssl CLI (no third-party Python package needed)."""
+    cmd = ["openssl", "enc", "-aes-128-cbc", "-K", key.hex(), "-iv", iv.hex()]
+    if not encrypt:
+        cmd.append("-d")
+    try:
+        proc = subprocess.run(cmd, input=data, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, check=False)
+    except FileNotFoundError:
+        raise TCastError("AES on this OS needs 'cryptography' (pip install cryptography) or OpenSSL in PATH")
+    if proc.returncode != 0:
+        raise TCastError("openssl AES failed: %s" % proc.stderr.decode("utf-8", "replace").strip())
+    return proc.stdout
+
+
+def aes_encrypt(data: bytes, key: bytes = TCL_AES_KEY, iv: bytes = TCL_AES_IV) -> bytes:
+    """Encrypt bytes with AES-128-CBC + PKCS7 via Windows CNG, cryptography, or openssl CLI."""
+    if sys.platform == "win32":
+        return _cng_aes(data, key, iv, True)
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    except ImportError:
+        return _openssl_aes(data, key, iv, True)
+    pad = _pkcs7_pad(data)
+    enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    return enc.update(pad) + enc.finalize()
+
+
+def aes_decrypt(data: bytes, key: bytes = TCL_AES_KEY, iv: bytes = TCL_AES_IV) -> bytes:
+    """Decrypt AES-128-CBC + PKCS7 bytes via Windows CNG, cryptography, or openssl CLI."""
+    if sys.platform == "win32":
+        return _cng_aes(data, key, iv, False)
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    except ImportError:
+        return _openssl_aes(data, key, iv, False)
+    dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    padded = dec.update(data) + dec.finalize()
+    return _pkcs7_unpad(padded)
+
+
+def _is_protocol_text(text: str) -> bool:
+    """Match official client validity check (Cd.f.a): JSON object or integer command head.
+
+    Mirrors official SDK: trimmed non-empty text starting with '{', or whose first '>>'
+    field parses as an integer (also rejects binary garbage containing control chars).
+    """
+    if not text or not all(ord(ch) in (9, 10, 13) or 32 <= ord(ch) != 127 for ch in text):
+        return False
+    t = text.strip()
+    if not t:
+        return False
+    if t.startswith("{"):
+        return True
+    head = t.split(">>", 1)[0].strip()
+    if not head:
+        return False
+    try:
+        int(head)
+        return True
+    except ValueError:
+        return False
 
 
 def parse_install_status(msg: str, pkg: str) -> Optional[Tuple[str, str]]:
@@ -81,11 +243,56 @@ def parse_install_status(msg: str, pkg: str) -> Optional[Tuple[str, str]]:
     return parts[1], ""
 
 
+def _handshake_wants_aes(msgs: List[str]) -> bool:
+    """Return True if a 159 identity reply requests AES-128-CBC.
+
+    Per official MagiConnect SDK (Bd.h.b), fields of a 159 reply ('>>' separated) are:
+      [0]='159', [1]=clientType, [2]=appVersionName:Code, [3]=softwareVersion,
+      [4]=tvDeviceNum, [5]=MAC address, [6]=encrypt flag ('' or 0 => plaintext, '1' => AES).
+    """
+    for m in msgs:
+        parts = m.strip().split(">>")
+        if parts and parts[0] == "159" and len(parts) > 6:
+            tok = parts[6].strip()
+            if tok == "":
+                continue
+            try:
+                if int(tok) == 1:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
 class TCastClient:
-    def __init__(self, host: str, port: int = DEFAULT_PORT, timeout: float = 5.0):
+    """T-Cast / MagiConnect TCP client.
+
+    mode:
+      - "auto" (default): send legacy plaintext '159>>1>>0' first (proven on CN sets); if the
+        TV's 159 identity reply puts a non-empty integer '1' at field index 6 (official SDK
+        position), switch to AES-128-CBC. If legacy handshake gets no reply, retry with the
+        official 6-field identity hello ('159>>name>>1>>client_id>>1>>1').
+      - "plaintext": force unencrypted session with '159>>1>>0'.
+      - "encrypted": send official identity hello (plaintext, as in the official app) and
+        force AES-128-CBC for subsequent non-159 commands.
+
+    Note (matches official client): '159' commands are ALWAYS sent in plaintext even when
+    AES is active; incoming frames are decoded per-frame (plaintext or AES auto-detected).
+    """
+
+    def __init__(self, host: str, port: int = DEFAULT_PORT, timeout: float = 5.0,
+                 mode: str = "auto", client_name: str = "T-Cast"):
+        if mode not in ("auto", "plaintext", "encrypted"):
+            raise ValueError("mode must be 'auto', 'plaintext' or 'encrypted'")
         self.host = host
         self.port = port
         self.timeout = timeout
+        self.mode = mode
+        self.client_name = re.sub(r"[\x00-\x1f>]", "", client_name) or "T-Cast"
+        self.client_id = uuid.uuid4().hex[:16]
+        self.encrypted = False
+        self.tv_info: Dict[str, object] = {}
+        self.function_code = ""
         self.sock: Optional[socket.socket] = None
         self._buf = b""
 
@@ -96,14 +303,109 @@ class TCastClient:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    def connect(self) -> None:
-        self.close()
+    def _secure_hello(self) -> str:
+        # Official Bd.h.D() + p392zd.d(1): 159>>{device_name}>>1>>{android_id}>>1>>1
+        return "159>>%s>>1>>%s>>1>>1" % (self.client_name, self.client_id)
+
+    def _open_socket(self) -> None:
         self.sock = socket.create_connection((self.host, self.port), self.timeout)
         self.sock.settimeout(0.4)
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except (AttributeError, OSError):
+            pass
         self._buf = b""
+
+    def _send_hello_plain(self) -> None:
+        self.send_text(self._secure_hello())
+
+    def _parse_identity(self, text: str) -> None:
+        """Parse a 159 reply's fields into self.tv_info (Bd.h.b field layout)."""
+        parts = text.strip().split(">>")
+        if not parts or parts[0] != "159":
+            return
+        self.tv_info["raw"] = text
+        keys = [
+            (1, "client_type"), (2, "app_version"), (3, "software_version"),
+            (4, "device_num"), (5, "mac"), (7, "bluetooth_mac"), (8, "tv_type"),
+            (9, "tv_store"), (10, "function_code"), (11, "tv_language"),
+            (12, "sn_code"), (13, "client_code"), (14, "country_code"),
+        ]
+        for idx, key in keys:
+            if len(parts) > idx and parts[idx] != "":
+                self.tv_info[key] = parts[idx]
+        if len(parts) > 10:
+            self.function_code = parts[10]
+        if len(parts) > 6:
+            tok = parts[6].strip()
+            if tok == "":
+                self.tv_info["encrypt_type"] = -1
+            else:
+                try:
+                    self.tv_info["encrypt_type"] = int(tok)
+                except ValueError:
+                    pass
+
+    def _apply_identity_state(self, msgs: List[str], allow_switch: bool = True) -> None:
+        """Apply official encryption-mode switching from 159 identity replies."""
+        for m in msgs:
+            parts = m.strip().split(">>")
+            if not parts or parts[0] != "159":
+                continue
+            self._parse_identity(m)
+            if allow_switch and len(parts) > 6:
+                tok = parts[6].strip()
+                if tok == "":
+                    self.encrypted = False
+                else:
+                    try:
+                        # Official e(int i): AES sender is used only when i == 1
+                        self.encrypted = int(tok) == 1
+                    except ValueError:
+                        pass
+
+    def connect(self) -> None:
+        self.close()
+        self.encrypted = False
+        self.tv_info = {}
+        self._open_socket()
+
+        if self.mode == "plaintext":
+            self.send_text("159>>1>>0")
+            self.read_available(wait=0.8, predicate=lambda ms: any(m.startswith("159") for m in ms))
+            return
+
+        if self.mode == "encrypted":
+            self._send_hello_plain()
+            msgs = self.read_available(wait=1.0, predicate=lambda ms: any(m.startswith("159") for m in ms))
+            if not msgs:
+                # Some firmware expects the legacy form before speaking
+                self.send_text("159>>1>>0")
+                self.read_available(wait=0.6)
+            self._apply_identity_state(msgs)
+            self.encrypted = True  # explicit user override
+            return
+
+        # mode == "auto": legacy plaintext first (known-good on CN ThunderBird / FFalcon)
         self.send_text("159>>1>>0")
-        time.sleep(0.3)
-        self.read_available(wait=0.7)
+        msgs = self.read_available(wait=0.9, predicate=lambda ms: any(m.startswith("159") for m in ms))
+        self._apply_identity_state(msgs)
+        if self.encrypted or msgs:
+            return
+
+        # Legacy hello ignored: reconnect and send the official 6-field identity hello
+        self.close()
+        self.encrypted = False
+        self._open_socket()
+        self._send_hello_plain()
+        s_msgs = self.read_available(wait=1.2, predicate=lambda ms: any(m.startswith("159") for m in ms))
+        self._apply_identity_state(s_msgs)
+        if s_msgs or self.encrypted:
+            return
+
+        # Silence from both: keep plaintext session and send legacy hello as last resort
+        self.send_text("159>>1>>0")
+        self.read_available(wait=0.4)
 
     def close(self) -> None:
         if self.sock is not None:
@@ -116,10 +418,38 @@ class TCastClient:
     def send_text(self, text: str) -> None:
         if self.sock is None:
             raise TCastError("Client is not connected")
-        self.sock.sendall(encode_text(text))
+        payload = text.encode("utf-8")
+        # Official rule (p378yd.b.d): cmd == 159 sets f2570b=True -> never encrypt 159 frames
+        head = text.strip().split(">>", 1)[0].strip()
+        if self.encrypted and head != "159":
+            self.sock.sendall(frame(aes_encrypt(payload)))
+        else:
+            self.sock.sendall(frame(payload))
 
     def heartbeat(self) -> None:
         self.send_text("150>>")
+
+    def _decode_frame(self, rf: bytes) -> Optional[str]:
+        """Decode one frame body with per-frame plaintext / AES auto-detection (Cd.f.b)."""
+        try:
+            s = rf.decode("utf-8")
+            if _is_protocol_text(s):
+                self._apply_identity_state([s], allow_switch=(self.mode == "auto"))
+                return s
+        except UnicodeDecodeError:
+            pass
+        if rf and len(rf) % 16 == 0:
+            try:
+                plain = aes_decrypt(rf).decode("utf-8")
+                if _is_protocol_text(plain):
+                    self.encrypted = True  # receiving valid AES payloads implies AES mode
+                    self._apply_identity_state([plain])
+                    return plain
+            except Exception:
+                pass
+        if not self.encrypted:
+            return rf.decode("utf-8", "replace")
+        return None
 
     def read_available(self, wait: float = 1.5, predicate: Optional[Callable[[List[str]], bool]] = None) -> List[str]:
         """Collect frames for up to `wait` seconds. Stop early if predicate(messages) is True."""
@@ -136,7 +466,12 @@ class TCastClient:
                 self._buf += chunk
             except socket.timeout:
                 pass
-            msgs, self._buf = extract_frames(self._buf)
+            raw_frames, self._buf = extract_raw_frames(self._buf)
+            msgs = []
+            for rf in raw_frames:
+                decoded = self._decode_frame(rf)
+                if decoded is not None:
+                    msgs.append(decoded)
             if msgs:
                 collected.extend(msgs)
                 if predicate and predicate(collected):
@@ -149,10 +484,19 @@ class TCastClient:
     def ping(self) -> str:
         self.read_available(wait=0.2)
         self.send_text("150>>")
-        msgs = self.read_available(wait=2.0, predicate=lambda ms: any("YES" in m for m in ms))
+        # Official client treats any protocol reply within timeout as proof of a live link,
+        # not strictly '150>>YES'.
+        msgs = self.read_available(wait=2.0, predicate=lambda ms: any(_is_protocol_text(m) for m in ms))
         for m in msgs:
             if "YES" in m:
                 return m
+        if msgs:
+            return msgs[0]
+        # Secondary official keepalive command (234>>) fallback
+        self.send_text("234>>")
+        msgs2 = self.read_available(wait=1.5, predicate=lambda ms: any(_is_protocol_text(m) for m in ms))
+        if msgs2:
+            return msgs2[0]
         raise TCastError("No heartbeat reply from %s:%d" % (self.host, self.port))
 
     def list_apps(self) -> List[str]:
@@ -252,12 +596,16 @@ def _progress_printer(stage: str, pct: int) -> None:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    p = argparse.ArgumentParser(description="T-Cast LAN control client for TCL / FFalcon / 雷鸟 Android TVs")
+    p = argparse.ArgumentParser(description="T-Cast / MagiConnect LAN client for TCL / FFalcon / 雷鸟 TVs")
     p.add_argument("--host", default=os.environ.get("TCAST_HOST", ""), help="TV LAN IPv4 address (or set TCAST_HOST)")
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help="T-Cast TCP port (default: 6553)")
+    p.add_argument("--mode", choices=["auto", "plaintext", "encrypted"], default=os.environ.get("TCAST_MODE", "auto"),
+                   help="Session mode: auto (default), plaintext, or encrypted (force AES-128-CBC)")
+    p.add_argument("--client-name", default="T-Cast", help="Client device name announced in the handshake")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("ping", help="Check heartbeat connectivity")
+    sub.add_parser("info", help="Print TV identity/capability info from the 159 handshake")
     sub.add_parser("apps", help="Request installed app list from the TV")
 
     lp = sub.add_parser("launch", help="Launch an app by package name")
@@ -279,13 +627,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     rp.add_argument("--wait", type=float, default=3.0, help="Seconds to listen for replies")
 
     args = p.parse_args(argv)
-    if not args.host:
-        p.error("--host is required (or set TCAST_HOST environment variable)")
 
     try:
-        with TCastClient(args.host, args.port) as tv:
+        if not args.host:
+            p.error("--host is required (or set TCAST_HOST environment variable)")
+
+        with TCastClient(args.host, args.port, mode=args.mode, client_name=args.client_name) as tv:
             if args.cmd == "ping":
                 print(tv.ping())
+            elif args.cmd == "info":
+                if not tv.tv_info:
+                    tv._send_hello_plain()
+                    tv.read_available(wait=1.0)
+                if tv.tv_info:
+                    for k, v in tv.tv_info.items():
+                        print("%s: %s" % (k, v))
+                    print("encrypted_session: %s" % tv.encrypted)
+                else:
+                    print("(no 159 identity fields reported; session encrypted=%s)" % tv.encrypted)
             elif args.cmd == "apps":
                 for m in tv.list_apps():
                     print(m)
