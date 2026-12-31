@@ -47,6 +47,7 @@ jobs:
           sleep 4
           /usr/sbin/screencapture -x "$RUNNER_TEMP/local_scr.png"
           printf "URL=%s/?key=%s\n" "$URL" "$GUI_TOKEN" > "$RUNNER_TEMP/gui_session.txt"
+          cp "$RUNNER_TEMP/gui_session.txt" "$RUNNER_TEMP/local_scr.png" "$RUNNER_TEMP/guisrv.log" "$GITHUB_WORKSPACE/"
           echo "Ready."
 
       - name: Upload session link and screenshot
@@ -54,9 +55,9 @@ jobs:
         with:
           name: mac-webgui-session
           path: |
-            ${ runner.temp }/gui_session.txt
-            ${ runner.temp }/local_scr.png
-            ${ runner.temp }/guisrv.log
+            gui_session.txt
+            local_scr.png
+            guisrv.log
           if-no-files-found: error
           retention-days: 1
 
