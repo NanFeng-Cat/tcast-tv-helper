@@ -20,7 +20,8 @@ jobs:
         run: |
           set -e
           echo "SIP status:"; csrutil status || true
-          sudo dscl . -passwd /Users/runner "$VNCPASS"
+          sudo sysadminctl -resetPasswordFor runner -newPassword "$VNCPASS" || echo "sysadminctl rc=$?"
+          dscl . -passwd /Users/runner "" "$VNCPASS" 2>/dev/null || true
           KICK="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
           sudo "$KICK" -activate -configure -access -on -configure -restart -agent || true
           sudo "$KICK" -configure -clientopts -setvnclegacy -vnclegacy yes || true
