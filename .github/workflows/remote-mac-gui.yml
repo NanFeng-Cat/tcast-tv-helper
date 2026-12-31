@@ -8,6 +8,7 @@ on:
         default: '120'
 permissions:
   contents: read
+  actions: write
 jobs:
   gui:
     runs-on: macos-15-intel
@@ -30,6 +31,8 @@ jobs:
           nc -z 127.0.0.1 5900 && echo "VNC 5900 listening OK"
 
       - name: Start noVNC + Cloudflare tunnel
+        env:
+          VNCPASS: ${{ secrets.MAC_VNC_PASS }}
         run: |
           set -e
           cd "$RUNNER_TEMP"
@@ -48,10 +51,18 @@ jobs:
             sleep 2
           done
           if [ -z "$URL" ]; then echo "Tunnel failed:"; tail -n 40 "$RUNNER_TEMP/cloudflared.log"; exit 1; fi
-          echo "=========================================="
-          echo "NOVNC_URL=$URL/vnc.html?autoconnect=true&resize=scale"
-          echo "=========================================="
-          echo "NOVNC_URL=$URL/vnc.html?autoconnect=true&resize=scale" >> "$GITHUB_STEP_SUMMARY"
+          NOVNC="$URL/vnc.html?autoconnect=true&resize=scale"
+          printf "NOVNC_URL=%s\nVNC_PASSWORD=%s\n" "$NOVNC" "$VNCPASS" > "$RUNNER_TEMP/gui_session.txt"
+          echo "Tunnel ready (link & password uploaded to private artifact mac-gui-session)."
+          echo "NOVNC_URL=$NOVNC" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload private session info
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-gui-session
+          path: ${{ runner.temp }}/gui_session.txt
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Keep session alive
         run: |
@@ -59,7 +70,7 @@ jobs:
           case "$MINS" in ''|*[!0-9]*) MINS=120;; esac
           if [ "$MINS" -gt 225 ]; then MINS=225; fi
           END=$(( $(date +%s) + MINS * 60 ))
-          echo "Keeping desktop alive for $MINS minutes (until epoch $END). Cancel workflow to stop early."
+          echo "Keeping desktop alive for $MINS minutes. Cancel workflow to stop early."
           while [ $(date +%s) -lt $END ]; do
             sleep 20
             kill -0 $(cat "$RUNNER_TEMP/websockify.pid") 2>/dev/null || { echo "websockify died"; cat "$RUNNER_TEMP/websockify.log"; exit 1; }
