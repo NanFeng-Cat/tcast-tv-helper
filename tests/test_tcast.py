@@ -338,5 +338,123 @@ class TCastAESTests(unittest.TestCase):
                 self.assertFalse(tv.encrypted)
                 self.assertIn("YES", tv.ping())
 
+    def test_key_keycodes_and_home_branch(self):
+        fake = FakeSecureSock(encrypt_flag="", ignore_legacy=False, send_mixed_plaintext=False)
+        with patch("socket.create_connection", return_value=fake):
+            with tcast.TCastClient("192.0.2.24", mode="auto") as tv:
+                tv.key("up")
+                tv.key("ok")
+                tv.key("back")
+                tv.key("mute")
+                tv.key("volup")
+                tv.key("voldown")
+                tv.key("power")
+                tv.key("42")
+                # Explicitly clear function_code[15] first -> Home uses 19
+                tv.function_code = "0" * 40
+                tv.key("home")
+                # Simulate TV advertising function_code[15] == '1' -> Home uses 45
+                tv.function_code = "0" * 15 + "1" + "0" * 20
+                tv.key("home")
+        self.assertEqual(fake.received_keys, [
+            "149>>11", "149>>15", "149>>16", "149>>23", "149>>21", "149>>22",
+            "149>>20", "149>>42", "149>>19", "149>>45",
+        ])
+
+
+class FakeUdpSock:
+    def __init__(self, scripted_replies=None):
+        self.sent = []  # list of (data, addr)
+        self.bound_port = None
+        self.closed = False
+        self._queue = list(scripted_replies or [])
+
+    def setsockopt(self, *a):
+        pass
+
+    def bind(self, addr):
+        self.bound_port = addr[1]
+
+    def settimeout(self, t):
+        pass
+
+    def sendto(self, data, addr):
+        self.sent.append((bytes(data), addr))
+        return len(data)
+
+    def recvfrom(self, n):
+        if self._queue:
+            item = self._queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        raise tcast.socket.timeout()
+
+    def close(self):
+        self.closed = True
+
+
+class TCastWakeAndDiscoveryTests(unittest.TestCase):
+    def test_wake_on_lan_official_port_7778_and_magic_packet(self):
+        fake = FakeUdpSock()
+        mac = "AA:BB:CC:DD:EE:FF"
+        with patch("socket.socket", return_value=fake):
+            n = tcast.wake_on_lan(mac, broadcast="192.0.2.255", port=7778, count=5, interval=0)
+        self.assertEqual(n, 6)  # 1 standard port-9 fallback + 5 official port-7778 packets
+        p9 = [x for x in fake.sent if x[1] == ("192.0.2.255", 9)]
+        p7778 = [x for x in fake.sent if x[1] == ("192.0.2.255", 7778)]
+        self.assertEqual(len(p9), 1)
+        self.assertEqual(len(p7778), 5)
+        for pkt, _ in fake.sent:
+            self.assertEqual(len(pkt), 102)
+            self.assertEqual(pkt[:6], b"\xff" * 6)
+            self.assertEqual(pkt[6:], bytes.fromhex("AABBCCDDEEFF") * 16)
+        self.assertTrue(fake.closed)
+        with self.assertRaises(tcast.TCastError):
+            tcast.parse_mac("not-a-mac")
+
+    def test_udp_discover_two_step_and_mac_unescape(self):
+        fc = "1" * 20 + "0" * 20
+        # field0=protocol '6', field1=ts, field2=name ('Living&#058TV'), field3='TV',
+        # field4=kind '1', extra: [0]='x', [1]=functionCode, [2]='0', [3]=MAC with &#058, NUL at end
+        tv_pkt = (
+            "6:1730000000000:Living&#058Room TV:TV:1:"
+            "x:%s:0:AA&#058BB&#058CC&#058DD&#058EE&#058FF\x00" % fc
+        ).encode("utf-8")
+        # Non-TV packet (another phone) must be ignored
+        phone_pkt = b"1:1730000000001:SomePhone:PHONE:1:x:0:0:0\x00"
+        fake = FakeUdpSock(scripted_replies=[
+            (phone_pkt, ("192.0.2.99", 6537)),
+            (tv_pkt, ("192.0.2.55", 6537)),
+        ])
+        with patch("socket.socket", return_value=fake):
+            devs = tcast.discover(timeout=0.6, client_name="MyPC", broadcast_addrs=["192.0.2.255"])
+        self.assertEqual(len(devs), 1)
+        d = devs[0]
+        self.assertEqual(d["ip"], "192.0.2.55")
+        self.assertEqual(d["protocol_version"], "6")
+        self.assertEqual(d["name"], "Living:Room TV")
+        self.assertEqual(d["function_code"], fc)
+        self.assertEqual(d["mac"], "AA:BB:CC:DD:EE:FF")
+
+        # Broadcast probe format matches official client string layout
+        bcasts = [(pkt, addr) for pkt, addr in fake.sent if addr[1] == 6537 and addr[0] == "192.0.2.255"]
+        self.assertTrue(bcasts)
+        btxt = bcasts[0][0].decode("utf-8")
+        self.assertTrue(btxt.startswith("1:"))
+        self.assertTrue(btxt.endswith(":0:0\x00"))
+        bparts = btxt.split(":")
+        self.assertEqual(bparts[3], "PHONE")
+        self.assertEqual(bparts[4], "1")
+
+        # Client must have unicast-replied kind=3 confirmation back to TV's source port
+        acks = [(pkt, addr) for pkt, addr in fake.sent if addr == ("192.0.2.55", 6537)]
+        self.assertTrue(acks, "expected unicast confirmation sent to TV source port")
+        aparts = acks[0][0].decode("utf-8").split(":")
+        self.assertEqual(aparts[3], "PHONE")
+        self.assertEqual(aparts[4], "3")
+        self.assertTrue(fake.closed)
+
+
 if __name__ == "__main__":
     unittest.main()

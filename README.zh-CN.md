@@ -26,6 +26,9 @@
 - **对齐官方的加解密边界规则**：即使在 AES 模式下，所有 `159` 报文依然明文发送；接收端**逐帧自适应**（明文与密文帧可混收，也支持 `{...}` 开头的 JSON 状态帧）。
 - 长任务自动心跳保活（`150>>`，带 `234>>` 兜底）；`ping` 收到任意有效协议回包即判定链路存活（不局限于 `150>>YES`）。
 - `info` 命令：打印握手拿到的电视身份信息（固件版本、设备型号、MAC、区域商店、功能码、是否启用加密会话）。
+- `key` 遥控按键：方向、确定、返回、主页、菜单、电源、音量±、静音、频道±（官方 `149>>{键码}` 键码表；Home 键按官方 `functionCode` 分支自动选 19 或 45）。
+- `wake` 网络唤醒（WOL）：按官方做法向 **UDP 7778** 发送 102 字节魔术包（同时兼容发一次标准 UDP 9），无需电视开机即可唤醒。
+- `discover` 局域网自动发现：按官方 **UDP 6537** 两步握手（广播请求 + 单播确认）自动找出同网段的电视及 MAC、名称和协议版本。
 - 查应用（`223>>GET`）、启动应用（`263>>1>>...`）、带进度推送安装 APK（`223>>INSTALL...`）。
 
 ## 环境要求
@@ -53,7 +56,17 @@ python tcast.py --host 192.168.1.100 launch com.androidfung.drminfo \
 python tcast.py --host 192.168.1.100 install https://example.com/DRMInfo.apk \
   --package com.androidfung.drminfo --label "DRM Info" --version 532 --size-mb 6
 
-# 5. 发任意原始指令调试
+# 5. 遥控按键（方向/确定/返回/主页/音量加减/静音/电源等）
+python tcast.py --host 192.168.1.100 key ok
+python tcast.py --host 192.168.1.100 key volup --count 3
+
+# 6. 自动搜索局域网内的电视（不需要 --host）
+python tcast.py discover
+
+# 7. 唤醒已关机的电视（需要电视 MAC，不需要 --host）
+python tcast.py wake --mac AA:BB:CC:DD:EE:FF
+
+# 8. 发任意原始指令调试
 python tcast.py --host 192.168.1.100 raw "223>>GET"
 
 # 如遇自动协商异常，可强制加密或强制明文：
@@ -72,6 +85,7 @@ with TCastClient("192.168.1.100", mode="auto") as tv:
     print("当前是否加密会话:", tv.encrypted)
     print("电视信息:", tv.tv_info)
     print(tv.ping())
+    tv.key("ok")  # 遥控按键（discover / wake_on_lan 可直接从 tcast 导入）
     tv.launch("com.androidfung.drminfo", "com.androidfung.drminfo.TvActivity")
     tv.install_apk(
         "https://example.com/DRMInfo.apk",
@@ -101,6 +115,9 @@ with TCastClient("192.168.1.100", mode="auto") as tv:
 | `159` 回包字段布局 | `[0]=159`、`[1]=clientType`、`[2]=版本名:版本号`、`[3]=电视固件版本`、`[4]=设备型号`、`[5]=MAC`、`[6]=加密标志（空或非 1 为明文，'1' 为 AES-128-CBC）` |
 | AES-128-CBC 参数 | Key 为 ASCII `tnscreentnscreen`（16 字节），IV 十六进制 `1234567890abcdef1234567890abcdef`（16 字节 `0x12,0x34,...,0xef` 重复两次），`AES/CBC/PKCS5Padding`；4 字节长度头写的是**密文长度**（16 的倍数）；加密模式下只有 `159` 保持明文 |
 | `150>>` / `234>>` | 心跳 / 保活探测 |
+| `149>>{键码}` | 遥控按键：上11 下12 左13 右14 确定15 返回16 菜单18 主页19(或45) 电源20 音量+21 音量-22 静音23 频道+27 频道-28 |
+| UDP 6537 广播 | 设备自动发现（官方两步广播/单播确认握手） |
+| UDP 7778 魔术包 | 官方 Wake-on-LAN 唤醒（关机时 TCP 6553 是断开的，需用 WOL） |
 | `285` | 配对 / 连接状态推送（JSON `status` 或 `status=...`，`status=2` 表示电视端拒绝） |
 | `223>>GET` | 请求已安装应用列表 |
 | `263>>1>>{"action":...,"component":{"pkg":...,"cls":...}}` | 启动 Activity |

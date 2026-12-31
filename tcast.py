@@ -3,8 +3,8 @@
 """T-Cast / MagiConnect client (TCP port 6553) for TCL / FFalcon / ThunderBird (雷鸟) TVs.
 
 Supports plaintext and AES-128-CBC encrypted sessions (auto-negotiated per the official
-MagiConnect / T-Cast Android SDK), heartbeat keep-alive, TV identity info, app listing,
-activity launching and APK push-install.
+MagiConnect / T-Cast Android SDK), heartbeat keep-alive, remote key presses, Wake-on-LAN,
+UDP LAN discovery, app listing, activity launching and APK push-install.
 
 Plaintext mode uses only the Python standard library (Python 3.8+).
 AES-128-CBC uses built-in Windows CNG (bcrypt.dll) on Windows; on macOS/Linux it uses
@@ -28,12 +28,29 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 DEFAULT_PORT = 6553
 MAX_FRAME = 16 * 1024 * 1024
+DISCOVERY_PORT = 6537
+WOL_OFFICIAL_PORT = 7778
 
 # T-Cast / MagiConnect "tnscreen" SDK AES-128-CBC parameters.
 # Verified in official MagiConnect APK: key from libjnitool.so NativeUtil.getKey()
 # ("tnscreentnscreen"), IV hardcoded in Cd.b.h as {0x12,0x34,...,0xef} x2 (16 bytes).
 TCL_AES_KEY = b"tnscreentnscreen"
 TCL_AES_IV = bytes.fromhex("1234567890abcdef1234567890abcdef")
+
+# Remote key codes for '149>>{code}' verified from official MagiConnect ATV panel
+# bindings (com.tcl.tcast.remotecontrol.AtvRemoteActivity, Qc.k, Qc.p, H.java).
+KEYCODES = {
+    "up": 11, "down": 12, "left": 13, "right": 14,
+    "ok": 15, "center": 15, "back": 16, "menu": 18,
+    "home": 19,  # becomes 45 when function_code[15] == '1' (official branch)
+    "power": 20,
+    "volup": 21, "volume_up": 21, "vol_up": 21,
+    "voldown": 22, "volume_down": 22, "vol_down": 22,
+    "mute": 23,
+    "chup": 27, "channel_up": 27,
+    "chdown": 28, "channel_down": 28,
+    "enter": 68,
+}
 
 STATE_LABELS = {
     "1": "downloading",
@@ -499,6 +516,40 @@ class TCastClient:
             return msgs2[0]
         raise TCastError("No heartbeat reply from %s:%d" % (self.host, self.port))
 
+    def key(self, key: object, count: int = 1, interval: float = 0.12) -> List[str]:
+        """Send remote key press(es) via '149>>{keycode}' (official MagiConnect key map).
+
+        `key` can be a KEYCODES name (e.g. 'up', 'ok', 'back', 'home', 'volup', 'mute', 'power')
+        or a numeric string/int key code. 'home' follows the official function-code branch
+        (code 45 if function_code[15] == '1', otherwise 19).
+        """
+        if count < 1:
+            raise TCastError("count must be >= 1")
+        if isinstance(key, str):
+            k = key.strip().lower()
+            if k in KEYCODES:
+                code = KEYCODES[k]
+            else:
+                try:
+                    code = int(k, 10)
+                except ValueError:
+                    raise TCastError("Unknown key '%s' (use a name like up/ok/back/home/volup or numeric code)" % key)
+        else:
+            code = int(key)
+        if code < 0:
+            raise TCastError("Key code must be >= 0")
+        if str(key).strip().lower() == "home" and len(self.function_code) > 15 and self.function_code[15] == "1":
+            code = 45
+
+        replies: List[str] = []
+        for i in range(count):
+            self.send_text("149>>%d" % code)
+            if i + 1 < count:
+                if interval > 0:
+                    time.sleep(interval)
+        replies.extend(self.read_available(wait=0.35))
+        return replies
+
     def list_apps(self) -> List[str]:
         self.read_available(wait=0.2)
         self.send_text("223>>GET")
@@ -584,6 +635,169 @@ class TCastClient:
         raise TCastError("Timed out waiting for installation to finish (%.0fs)" % timeout)
 
 
+def parse_mac(mac: str) -> bytes:
+    """Parse 'AA:BB:CC:DD:EE:FF' / 'AA-BB-...' / 12 hex chars into 6 bytes."""
+    s = re.sub(r"[:\-\s]", "", mac)
+    if not re.fullmatch(r"[0-9a-fA-F]{12}", s):
+        raise TCastError("Invalid MAC address: %r" % mac)
+    return bytes.fromhex(s)
+
+
+def wake_on_lan(
+    mac: str,
+    broadcast: str = "255.255.255.255",
+    port: int = WOL_OFFICIAL_PORT,
+    count: int = 5,
+    interval: float = 1.0,
+    also_standard_port: bool = True,
+) -> int:
+    """Send Wake-on-LAN magic packets (official MagiConnect method).
+
+    Official app behavior (Ra/a.java): 102-byte magic packet to UDP port **7778** on
+    255.255.255.255, repeated 5 times (1s apart). Returns number of packets sent.
+    """
+    mac_bytes = parse_mac(mac)
+    magic = b"\xff" * 6 + mac_bytes * 16
+    sent = 0
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        if also_standard_port and port != 9:
+            sock.sendto(magic, (broadcast, 9))
+            sent += 1
+        for i in range(max(1, count)):
+            sock.sendto(magic, (broadcast, port))
+            sent += 1
+            if i + 1 < max(1, count) and interval > 0:
+                time.sleep(interval)
+    finally:
+        sock.close()
+    return sent
+
+
+def parse_discovery_reply(text: str) -> Optional[Dict[str, object]]:
+    """Parse a UDP discovery datagram; only TCL/雷鸟 'TV' announcements are accepted.
+
+    Layout (official Dd.a / B6.l0): colon-separated fields 0..5, where
+      [0]=protocolVersion, [1]=timestamp, [2]=device name, [3]='TV' (or 'PHONE'),
+      [4]=kind (1 announce/query, 3 ack, 2 offline), [5:]=extra info joined by ':'.
+    In the extra field, index [1] is functionCode and [3] is MAC ('&#058' escapes ':').
+    The NUL ('\\x00') byte is stripped (official removes '\\u0000').
+    """
+    parts = text.split(":")
+    if len(parts) < 6 or parts[3] != "TV":
+        return None
+    try:
+        kind = int(parts[4])
+    except ValueError:
+        return None
+    extra = ":".join(parts[5:]).replace("\x00", "")
+    ep = extra.split(":")
+    function_code = ep[1] if len(ep) > 1 else ""
+    mac = ep[3].replace("&#058", ":") if len(ep) > 3 else ""
+    name = parts[2].replace("&#058", ":")
+    return {
+        "protocol_version": parts[0],
+        "timestamp": parts[1],
+        "name": name,
+        "device_type": parts[3],
+        "kind": kind,
+        "function_code": function_code,
+        "mac": mac,
+        "raw": text,
+    }
+
+
+def _default_broadcast_addrs() -> List[str]:
+    addrs = ["255.255.255.255"]
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if ip.startswith("127.") or ip.startswith("169.254."):
+                continue
+            segs = ip.split(".")
+            if len(segs) == 4 and segs[0].isdigit():
+                b = ".".join(segs[:3] + ["255"])
+                if b not in addrs:
+                    addrs.append(b)
+    except OSError:
+        pass
+    return addrs
+
+
+def discover(
+    timeout: float = 4.0,
+    client_name: str = "T-Cast",
+    broadcast_addrs: Optional[List[str]] = None,
+) -> List[Dict[str, object]]:
+    """Discover TVs on the local network via UDP port 6537 (official two-step handshake).
+
+    Sends '1:{ts}:{name}:PHONE:1:{name}:{uuid}:0:0\\x00' broadcast, replies to 'kind=1'
+    TV announcements with a unicast 'kind=3' confirmation, and returns deduplicated TV info.
+    """
+    safe_name = re.sub(r"[:\x00-\x1f>]", "", client_name) or "PC"
+    cid = str(uuid.uuid4())
+    targets = list(broadcast_addrs) if broadcast_addrs else _default_broadcast_addrs()
+
+    def build_packet(kind: int) -> bytes:
+        ts = int(time.time() * 1000)
+        s = "1:%d:%s:PHONE:%d:%s:%s:0:0\x00" % (ts, safe_name, kind, safe_name, cid)
+        return s.encode("utf-8")
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    found: Dict[str, Dict[str, object]] = {}
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        bound = False
+        for p in range(DISCOVERY_PORT, DISCOVERY_PORT + 21):
+            try:
+                sock.bind(("", p))
+                bound = True
+                break
+            except OSError:
+                continue
+        if not bound:
+            sock.bind(("", 0))
+
+        deadline = time.monotonic() + max(0.5, timeout)
+        next_bcast = 0.0
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if now >= next_bcast:
+                pkt = build_packet(1)
+                for baddr in targets:
+                    try:
+                        sock.sendto(pkt, (baddr, DISCOVERY_PORT))
+                    except OSError:
+                        continue
+                next_bcast = now + 1.8
+            sock.settimeout(min(0.25, max(0.01, deadline - time.monotonic())))
+            try:
+                data, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not data:
+                continue
+            info = parse_discovery_reply(data.decode("utf-8", "replace"))
+            if info is None:
+                continue
+            info["ip"] = addr[0]
+            kind = int(info["kind"])
+            if kind == 1:
+                try:
+                    sock.sendto(build_packet(3), (addr[0], addr[1]))
+                except OSError:
+                    pass
+            if kind in (1, 3, 4):
+                found[addr[0]] = info
+    finally:
+        sock.close()
+    return [found[k] for k in sorted(found)]
+
+
 def _progress_printer(stage: str, pct: int) -> None:
     if stage == "downloading":
         print("\rDownloading: %3d%%" % pct, end="", flush=True)
@@ -608,6 +822,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("info", help="Print TV identity/capability info from the 159 handshake")
     sub.add_parser("apps", help="Request installed app list from the TV")
 
+    kp = sub.add_parser("key", help="Press a remote key (up/down/left/right/ok/back/home/menu/power/volup/voldown/mute/chup/chdown)")
+    kp.add_argument("name", help="Key name (e.g. ok, volup, home) or numeric key code")
+    kp.add_argument("--count", type=int, default=1, help="Repeat count (default: 1)")
+    kp.add_argument("--interval", type=float, default=0.12, help="Delay between repeats in seconds")
+
+    wp = sub.add_parser("wake", help="Wake a powered-off TV via Wake-on-LAN (no --host needed)")
+    wp.add_argument("--mac", default=os.environ.get("TCAST_MAC", ""), help="TV MAC address (or set TCAST_MAC)")
+    wp.add_argument("--broadcast", default="255.255.255.255", help="Broadcast address (default: 255.255.255.255)")
+    wp.add_argument("--wol-port", type=int, default=WOL_OFFICIAL_PORT,
+                    help="Official T-Cast WOL UDP port (default: 7778; standard WOL port 9 is also tried once)")
+    wp.add_argument("--count", type=int, default=5, help="Number of magic packets to send (default: 5)")
+
+    dp = sub.add_parser("discover", help="Find T-Cast TVs on the LAN via UDP 6537 (no --host needed)")
+    dp.add_argument("--timeout", type=float, default=4.0, help="Discovery listen window in seconds")
+    dp.add_argument("--broadcast", action="append", default=None,
+                    help="Specific broadcast IP to target (repeatable; e.g. 192.168.31.255)")
+
     lp = sub.add_parser("launch", help="Launch an app by package name")
     lp.add_argument("package", help="e.g. com.androidfung.drminfo")
     lp.add_argument("--activity", default=None, help="Activity class name (recommended if default resolution fails)")
@@ -629,6 +860,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = p.parse_args(argv)
 
     try:
+        if args.cmd == "discover":
+            devs = discover(timeout=args.timeout, client_name=args.client_name, broadcast_addrs=args.broadcast)
+            if not devs:
+                print("No TVs found via UDP discovery (try --broadcast <your-subnet>.255 or specify --host directly).")
+                return 1
+            for d in devs:
+                print("%s\t%s\t(protocol %s, MAC %s)" % (d["ip"], d["name"], d["protocol_version"], d["mac"] or "n/a"))
+            return 0
+
+        if args.cmd == "wake":
+            if not args.mac:
+                p.error("--mac is required for wake (or set TCAST_MAC)")
+            n = wake_on_lan(args.mac, broadcast=args.broadcast, port=args.wol_port, count=args.count)
+            print("Sent %d Wake-on-LAN magic packets for %s. Cold boot may take 20-60s before TCP 6553 responds."
+                  % (n, args.mac))
+            return 0
+
         if not args.host:
             p.error("--host is required (or set TCAST_HOST environment variable)")
 
@@ -645,6 +893,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print("encrypted_session: %s" % tv.encrypted)
                 else:
                     print("(no 159 identity fields reported; session encrypted=%s)" % tv.encrypted)
+            elif args.cmd == "key":
+                for m in tv.key(args.name, count=args.count, interval=args.interval):
+                    print(m)
             elif args.cmd == "apps":
                 for m in tv.list_apps():
                     print(m)

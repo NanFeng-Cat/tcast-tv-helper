@@ -26,6 +26,9 @@ This is a clean-room Python implementation. It contains **no proprietary TCL cod
 - **Official encryption boundary rules**: `159` handshakes are always sent as plaintext even in AES mode; incoming frames are decoded **per frame** (plaintext and AES frames can be mixed, including JSON `{...}` frames).
 - Heartbeat keep-alive during long operations (`150>>`, plus `234>>` fallback); `ping` accepts any valid protocol reply as liveness, not only `150>>YES`
 - `info` command: print TV identity fields from the `159` reply (software version, device model, MAC, TV store/region, function code, negotiated encryption)
+- `key` remote control: D-pad, OK, Back, Home, Menu, Power, Volume +/-, Mute, Channel +/- via official `149>>{code}` key codes (Home automatically selects 19 or 45 based on official `function_code` branch)
+- `wake` Wake-on-LAN: official UDP **7778** 102-byte magic packet (5 packets, plus 1 standard UDP port 9 fallback), wakes a powered-off TV without needing TCP 6553
+- `discover` LAN auto-discovery: official **UDP 6537** two-step handshake (broadcast request + unicast confirmation) finds TVs on your subnet along with MAC, name and protocol version
 - List installed apps (`223>>GET`), launch activities (`263>>1>>...`), push-install APKs with progress (`223>>INSTALL...`)
 
 ## Requirements
@@ -56,7 +59,17 @@ python tcast.py --host 192.168.1.100 launch com.androidfung.drminfo \
 python tcast.py --host 192.168.1.100 install https://example.com/DRMInfo.apk \
   --package com.androidfung.drminfo --label "DRM Info" --version 532 --size-mb 6
 
-# 5. Send any raw T-Cast command
+# 5. Remote control keys (up/down/left/right/ok/back/home/menu/power/volup/voldown/mute/chup/chdown)
+python tcast.py --host 192.168.1.100 key ok
+python tcast.py --host 192.168.1.100 key volup --count 3
+
+# 6. Auto-discover TVs on the LAN (no --host required)
+python tcast.py discover
+
+# 7. Wake a powered-off TV (needs TV MAC, no --host required)
+python tcast.py wake --mac AA:BB:CC:DD:EE:FF
+
+# 8. Send any raw T-Cast command
 python tcast.py --host 192.168.1.100 raw "223>>GET"
 ```
 
@@ -71,6 +84,7 @@ with TCastClient("192.168.1.100", mode="auto") as tv:
     print("encrypted session:", tv.encrypted)
     print("tv info:", tv.tv_info)
     print(tv.ping())
+    tv.key("ok")  # remote key press (discover / wake_on_lan are module helpers)
     tv.launch("com.androidfung.drminfo", "com.androidfung.drminfo.TvActivity")
     tv.install_apk(
         "https://example.com/DRMInfo.apk",
@@ -100,6 +114,9 @@ Frames are `4-byte big-endian length` + payload, fields separated by `>>`.
 | `159` reply layout | `[0]=159`, `[1]=clientType`, `[2]=appVer:code`, `[3]=softwareVersion`, `[4]=deviceNum`, `[5]=MAC`, `[6]=encrypt flag ('' or non-1 => plaintext, '1' => AES-128-CBC)` |
 | AES-128-CBC parameters | Key `tnscreentnscreen` (16 ASCII bytes), IV hex `1234567890abcdef1234567890abcdef` (16 bytes: `0x12,0x34,...,0xef` x2), `AES/CBC/PKCS5Padding`. Length prefix is the **ciphertext byte length** (multiple of 16). Only `159` stays plaintext when AES is active |
 | `150>>` / `234>>` | Keep-alive / heartbeat probes |
+| `149>>{code}` | Remote key: up=11, down=12, left=13, right=14, ok=15, back=16, menu=18, home=19 (or 45), power=20, volup=21, voldown=22, mute=23, chup=27, chdown=28 |
+| UDP 6537 broadcast | TV discovery (official two-step broadcast/unicast handshake) |
+| UDP 7778 magic packet | Official Wake-on-LAN target port (TCP 6553 is closed when TV is off) |
 | `285` | Pairing / connection status push (JSON `status` or `status=...`, `status=2` means rejected by TV) |
 | `223>>GET` | Request installed app list |
 | `263>>1>>{"action":...,"component":{"pkg":...,"cls":...}}` | Start activity |
