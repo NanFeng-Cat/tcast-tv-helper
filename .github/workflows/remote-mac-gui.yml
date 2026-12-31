@@ -1,0 +1,67 @@
+name: Remote Mac GUI (Manual Only)
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'Session length in minutes (default 120, max 225)'
+        required: false
+        default: '120'
+permissions:
+  contents: read
+jobs:
+  gui:
+    runs-on: macos-15-intel
+    timeout-minutes: 235
+    steps:
+      - name: Enable macOS Screen Sharing (password protected)
+        env:
+          VNCPASS: ${{ secrets.MAC_VNC_PASS }}
+        run: |
+          set -e
+          echo "SIP status:"; csrutil status || true
+          KICK="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
+          sudo "$KICK" -activate -configure -access -on -configure -restart -agent || true
+          sudo "$KICK" -configure -clientopts -setvnclegacy -vnclegacy yes || true
+          sudo defaults write /Library/Preferences/com.apple.RemoteManagement VNCLegacyConnectionsEnabled -bool true
+          sudo "$KICK" -configure -clientopts -setvncpw -vncpw "$VNCPASS"
+          sudo "$KICK" -configure -users runner -access -on -privs -all || true
+          sudo launchctl kickstart -k system/com.apple.screensharing || true
+          sleep 5
+          nc -z 127.0.0.1 5900 && echo "VNC 5900 listening OK"
+
+      - name: Start noVNC + Cloudflare tunnel
+        run: |
+          set -e
+          cd "$RUNNER_TEMP"
+          curl -sSL --fail https://github.com/novnc/noVNC/archive/refs/tags/v1.5.0.tar.gz -o novnc.tgz
+          tar xzf novnc.tgz
+          python3 -m pip install --user --quiet websockify
+          if ! command -v cloudflared >/dev/null 2>&1; then brew install cloudflared; fi
+          nohup python3 -m websockify --web "$RUNNER_TEMP/noVNC-1.5.0" 127.0.0.1:6080 127.0.0.1:5900 > "$RUNNER_TEMP/websockify.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/websockify.pid"
+          nohup cloudflared tunnel --url http://127.0.0.1:6080 --no-autoupdate > "$RUNNER_TEMP/cloudflared.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/cloudflared.pid"
+          URL=""
+          for i in $(seq 1 40); do
+            URL=$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/cloudflared.log" | head -n1 || true)
+            if [ -n "$URL" ]; then break; fi
+            sleep 2
+          done
+          if [ -z "$URL" ]; then echo "Tunnel failed:"; tail -n 40 "$RUNNER_TEMP/cloudflared.log"; exit 1; fi
+          echo "=========================================="
+          echo "NOVNC_URL=$URL/vnc.html?autoconnect=true&resize=scale"
+          echo "=========================================="
+          echo "NOVNC_URL=$URL/vnc.html?autoconnect=true&resize=scale" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep session alive
+        run: |
+          MINS="${{ inputs.minutes }}"
+          case "$MINS" in ''|*[!0-9]*) MINS=120;; esac
+          if [ "$MINS" -gt 225 ]; then MINS=225; fi
+          END=$(( $(date +%s) + MINS * 60 ))
+          echo "Keeping desktop alive for $MINS minutes (until epoch $END). Cancel workflow to stop early."
+          while [ $(date +%s) -lt $END ]; do
+            sleep 20
+            kill -0 $(cat "$RUNNER_TEMP/websockify.pid") 2>/dev/null || { echo "websockify died"; cat "$RUNNER_TEMP/websockify.log"; exit 1; }
+            kill -0 $(cat "$RUNNER_TEMP/cloudflared.pid") 2>/dev/null || { echo "cloudflared died"; exit 1; }
+          done
